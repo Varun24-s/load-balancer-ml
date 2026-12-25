@@ -80,7 +80,7 @@ ilb/
 
 ### 1. Environment Setup (Python 3.13 recommended)
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/Varun24-s/load-balancer-ml
 cd ilb
 python3.13 -m venv .venv
 source .venv/bin/activate
@@ -209,11 +209,3 @@ Dataset: `2,940` balanced Round Robin rows (`980` per backend, `0` errors) split
 2. **Known Limitations:**
    - Static `capacity` stays fixed in the feature vector even during hidden degradation (`degradation` scenario), explaining why `least_connections` beat ML when `backend-a` was silently throttled.
    - All processes share one laptop's CPU cores; multi-host network jitter is not simulated.
-
----
-
-## Resume-Ready Summary Bullets (Grounded in Measured Results)
-
-- Built an asynchronous FastAPI/`httpx.AsyncClient` reverse proxy load balancer in Python supporting 5 conventional policies and 4 PyTorch ML policies (`MLP`, `LSTM`, 5-seed Deep Ensemble uncertainty, and reliability-guarded adaptive fallback) with `33/33` passing `pytest` tests.
-- Designed a leak-free Locust + `psutil` telemetry pipeline (`2,940` balanced samples, chronological & unseen-scenario splits); trained a Huber-loss PyTorch MLP achieving `29.51 ms` chronological MAE and **`0.035 ms`** 3-candidate inference latency (~475× faster than Random Forest).
-- Benchmarked all 9 strategies across mixed, burst, and chaos-degradation workloads: adaptive uncertainty-aware ML routing cut mean latency by **21.4%** (`100.9` vs `128.3 ms`) and P95 by **46.9%** (`242.9` vs `457.1 ms`) under mixed workloads, while empirically establishing when `weighted_round_robin` (homogeneous bursts) and `least_connections` (unseen capacity degradation) remain superior.
