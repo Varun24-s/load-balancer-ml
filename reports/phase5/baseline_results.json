@@ -1,0 +1,41 @@
+[
+  {
+    "model": "LinearRegression",
+    "train_s": 0.0261,
+    "infer_3cand_ms": 0.1291,
+    "val_mae": 61.49,
+    "val_rmse": 100.91,
+    "chrono_mae": 49.1,
+    "chrono_rmse": 69.44,
+    "unseen_mae": 52.69,
+    "unseen_rmse": 87.1,
+    "periodic_mae": 52.15,
+    "degrad_mae": 53.39
+  },
+  {
+    "model": "Ridge(alpha=100.0)",
+    "train_s": 0.0261,
+    "infer_3cand_ms": 0.0903,
+    "val_mae": 57.97,
+    "val_rmse": 96.32,
+    "chrono_mae": 46.88,
+    "chrono_rmse": 67.8,
+    "unseen_mae": 50.63,
+    "unseen_rmse": 86.26,
+    "periodic_mae": 50.31,
+    "degrad_mae": 51.03
+  },
+  {
+    "model": "RandomForest(depth=10)",
+    "train_s": 0.3299,
+    "infer_3cand_ms": 16.499,
+    "val_mae": 49.32,
+    "val_rmse": 93.82,
+    "chrono_mae": 38.53,
+    "chrono_rmse": 67.52,
+    "unseen_mae": 43.26,
+    "unseen_rmse": 82.79,
+    "periodic_mae": 48.11,
+    "degrad_mae": 36.99
+  }
+]

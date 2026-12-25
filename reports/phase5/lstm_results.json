@@ -1,0 +1,30 @@
+[
+  {
+    "model": "LSTM_seq_MSE",
+    "epochs_run": 55,
+    "train_s": 2.678,
+    "infer_3cand_ms": 0.3001,
+    "val_mae": 55.1,
+    "val_rmse": 97.01,
+    "chrono_mae": 44.5,
+    "chrono_rmse": 76.38,
+    "unseen_mae": 51.16,
+    "unseen_rmse": 94.85,
+    "periodic_mae": 49.11,
+    "degrad_mae": 53.81
+  },
+  {
+    "model": "LSTM_seq_Huber",
+    "epochs_run": 60,
+    "train_s": 2.484,
+    "infer_3cand_ms": 0.2953,
+    "val_mae": 46.06,
+    "val_rmse": 91.25,
+    "chrono_mae": 34.01,
+    "chrono_rmse": 70.16,
+    "unseen_mae": 41.74,
+    "unseen_rmse": 91.57,
+    "periodic_mae": 41.25,
+    "degrad_mae": 42.36
+  }
+]

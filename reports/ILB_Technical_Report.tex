@@ -1,0 +1,350 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.68in,top=0.72in,bottom=0.72in]{geometry}
+\usepackage{mathptmx}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{hyperref}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!55!black,
+    urlcolor=blue!55!black,
+    citecolor=blue!55!black
+}
+
+% Standard IEEE-like compact section styling
+\titleformat{\section}{\normalfont\large\bfseries\centering}{\Roman{section}.}{0.5em}{\uppercase}
+\titleformat{\subsection}{\normalfont\normalsize\itshape}{\Alph{subsection}.}{0.4em}{}
+\titlespacing*{\section}{0pt}{10pt}{4pt}
+\titlespacing*{\subsection}{0pt}{7pt}{2.5pt}
+\setlength{\columnsep}{0.24in}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{1.5pt}
+\captionsetup{font=small,labelfont=bf}
+
+\title{\vspace{-1.2em}\textbf{\Large Empirical Evaluation of Machine-Learning-Based and Uncertainty-Aware HTTP Load Balancing Under Dynamic and Heterogeneous Workloads}\vspace{0.3em}}
+
+\author{
+    Intelligent ML-Based Load Balancer (ILB) Project\\
+    \textit{End-to-End Asynchronous Systems Engineering \& Applied Deep Learning Technical Report}\\
+    \small Python 3.13.3 $\cdot$ FastAPI $\cdot$ \texttt{httpx.AsyncClient} $\cdot$ PyTorch 2.16 $\cdot$ Locust 2.48 $\cdot$ \texttt{psutil} 7.2
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Conventional HTTP load-balancing algorithms rely on static rules (Round Robin, Random, Weighted Round Robin) or single reactive signals (Least Connections, Least Response Time). While lightweight, these heuristics either ignore incoming request complexity, rely on stale capacity assumptions, or trigger oscillatory feedback stampedes under burst concurrency. In this work, we design, instrument, and empirically evaluate an asynchronous Python reverse proxy integrating real-time \texttt{psutil} observability, leak-free pre-dispatch feature engineering, and in-process PyTorch latency predictors---including a Multi-Layer Perceptron (MLP), a sequence-aware Long Short-Term Memory (LSTM) network, a 5-member Deep Ensemble for epistemic uncertainty estimation, and a reliability-guarded adaptive router. Crucially, rather than assuming machine learning (ML) universally outperforms classical heuristics, we benchmark all nine routing strategies across mixed heterogeneous, homogeneous burst, and hidden backend-degradation workloads with repeated trials. Our results demonstrate clear regime-dependent trade-offs: adaptive uncertainty-aware ML routing achieves \textbf{100.9\,$\pm$\,0.6\,ms} mean latency (\textbf{242.9\,ms} P95, \textbf{54.6\,RPS}) on mixed workloads---reducing mean latency by \textbf{21.4\%} and P95 by \textbf{46.9\%} over Least Connections---while zero-overhead Weighted Round Robin edges out ML on homogeneous bursts (\textbf{206.8\,$\pm$\,4.5\,ms}, \textbf{53.8\,RPS}), and Least Connections dominates under hidden capacity degradation (\textbf{122.6\,$\pm$\,0.7\,ms}, \textbf{46.9\,RPS}) where ML models conditioned on stale static capacity features under-correct.
+\end{abstract}
+
+\noindent\textbf{\textit{Index Terms---}}Load Balancing, Reverse Proxy, Asynchronous I/O, Latency Prediction, Deep Ensembles, Uncertainty-Aware Routing, Observability, Empirical Systems Evaluation.
+
+\section{Introduction}
+Modern web services operate over heterogeneous server pools whose effective capacities fluctuate due to resource contention, variable request costs, background jobs, and partial degradations. Load balancers sit on the critical request path and must choose a healthy backend in sub-millisecond time while minimizing mean and tail latency (P95/P99), maximizing throughput, and preventing cascading failures.
+
+A widely held hypothesis in applied ML for systems is that learning a predictive latency model $\hat{L}_i = f_\theta(S_i, R)$---mapping real-time backend state $S_i$ and incoming request characteristics $R$ to expected end-to-end latency---should outperform conventional routing heuristics. However, naive ML integration frequently fails in practice due to four overlooked risks: (i)~\emph{data leakage} from post-hoc or lagging rolling metrics, (ii)~\emph{policy-induced sampling bias} during data collection, (iii)~\emph{inference overhead} eroding routing gains on fast requests, and (iv)~\emph{distribution shift} when backend capacities change silently.
+
+This paper documents an eight-phase, end-to-end engineering and empirical study built entirely with local Python processes (no Docker, Kubernetes, Redis, or external message brokers). Specifically, our contributions are:
+\begin{enumerate}
+    \item A modular, asynchronous FastAPI reverse proxy (\texttt{httpx.AsyncClient} pool) supporting five conventional strategies, four PyTorch ML strategies, background health checking with hysteresis, dynamic backend registration, and idempotent retry/fallback (verified by 33/33 automated \texttt{pytest} tests).
+    \item A non-blocking observability pipeline combining pull-based \texttt{psutil} resource scraping with load-balancer-side rolling windows, exposing staleness (\texttt{metric\_age\_ms}) and lag ring buffers.
+    \item A leak-free Locust dataset ($N=2{,}940$ balanced Round Robin requests across six workload regimes) with strict chronological splitting and two completely held-out unseen scenarios (\texttt{periodic} and \texttt{degradation}).
+    \item Controlled offline ablations comparing Linear/Ridge Regression, Random Forest, MLP (MSE vs.\ Huber; 18 vs.\ 34 features), LSTM, and a 5-member Deep Ensemble on accuracy, generalization, and inference latency.
+    \item Live, multi-trial nine-strategy benchmarks delineating precisely when ML helps, when static weights suffice, and when reactive Least Connections wins.
+\end{enumerate}
+
+\section{System Architecture \& Problem Formulation}
+\subsection{End-to-End Architecture}
+The system consists of a single client-facing FastAPI reverse proxy forwarding HTTP traffic to three independent FastAPI backend OS processes (\texttt{backends/server.py}) with heterogeneous nominal capacities and bounded worker semaphores: \texttt{backend-a} (port~8001, $c_a=1.5$, 6 workers), \texttt{backend-b} (port~8002, $c_b=1.0$, 4 workers), and \texttt{backend-c} (port~8003, $c_c=0.6$, 2 workers). Running separate OS processes provides each backend with its own TCP socket, \texttt{asyncio} event loop, memory space, and Python Global Interpreter Lock (GIL).
+
+The proxy maintains a single shared \texttt{httpx.AsyncClient} connection pool initialized during FastAPI's \texttt{lifespan} for HTTP/1.1 keep-alive reuse. Request forwarding enforces RFC~9110 hop-by-hop header filtering (preventing corrupted \texttt{Content-Length} or \texttt{Content-Encoding} responses), retries idempotent requests on transport failures, and wraps every dispatch in a \texttt{try/finally} invariant so \texttt{active\_connections} cannot leak on timeouts or cancellations.
+
+\subsection{Latency Decomposition \& Queueing Dynamics}
+Client-observed end-to-end latency decomposes into four additive terms:
+\begin{equation}
+L_{\mathrm{e2e}} = L_{\mathrm{net,req}} + L_{\mathrm{queue}} + L_{\mathrm{proc}} + L_{\mathrm{net,resp}} .
+\label{eq:latency_decomp}
+\end{equation}
+Each backend exposes three workload endpoints with bounded \texttt{asyncio.Semaphore} admission control: \texttt{/light} ($\sim$12\,ms$/c_i$ I/O sleep with $\pm$10\% jitter), \texttt{/data?size\_kb} ($(35 + 0.5\cdot\text{size\_kb})\,\text{ms}/c_i$ I/O + JSON payload), and \texttt{/compute?complexity} ($6\times 10^5\cdot\text{complexity}/c_i$ integer-loop iterations offloaded via \texttt{asyncio.to\_thread}). \texttt{/health} and \texttt{/metrics} intentionally bypass the workload semaphore so liveness probes remain unobstructed by semaphore queues. Under steady-state arrivals at rate $\lambda$, average in-flight concurrency obeys Little's Law:
+\begin{equation}
+N = \lambda \cdot W .
+\label{eq:littles_law}
+\end{equation}
+Response-time smoothing in the backend registry uses an Exponentially Weighted Moving Average (EWMA) with $\alpha=0.2$, updated \emph{only on HTTP $<500$ successes} so fast connection-refused errors ($\sim$0.3\,ms) never poison latency estimates:
+\begin{equation}
+L_{\mathrm{ewma}}^{(t)} = \alpha \, L^{(t)} + (1-\alpha)\, L_{\mathrm{ewma}}^{(t-1)} .
+\label{eq:ewma}
+\end{equation}
+
+\subsection{Routing Policies \& Uncertainty-Aware Scoring}
+Five conventional policies share a pure \texttt{RoutingStrategy} interface: \texttt{random}, \texttt{round\_robin}, \texttt{weighted\_round\_robin} (smooth capacity-weighted), \texttt{least\_connections} (with rotating cursor tie-breaking to avoid starving idle servers), and pure \texttt{least\_response\_time} (with cold-start exploration for unmeasured backends).
+
+Four ML policies share the identical pre-dispatch feature extractor (\texttt{monitoring/dataset\_logger.py}) to eliminate training-serving skew: \texttt{ml\_mlp} (single best MLP), \texttt{ml\_lstm} (sequence LSTM), \texttt{ml\_uncertainty} (5-member Deep Ensemble), and \texttt{ml\_adaptive} (ensemble + reliability guards). Given $M=5$ independently seeded ensemble members $\{\hat{L}_i^{(m)}\}_{m=1}^M$, predicted latency and epistemic uncertainty are
+\begin{equation}
+\hat{L}_i = \frac{1}{M}\sum_{m=1}^{M}\hat{L}_i^{(m)}, \qquad
+U_i = \sqrt{\frac{1}{M}\sum_{m=1}^{M}\bigl(\hat{L}_i^{(m)}-\hat{L}_i\bigr)^2},
+\end{equation}
+and the routing objective penalizes high-uncertainty candidates:
+\begin{equation}
+\mathrm{Score}_i = \hat{L}_i + \lambda U_i \quad (\lambda=0.5) .
+\label{eq:uncertainty_score}
+\end{equation}
+The \texttt{ml\_adaptive} policy additionally applies EWMA score smoothing ($\alpha_s=0.6$), switching hysteresis ($3.0\,\text{ms}$ margin), and automatic fallback to \texttt{least\_connections} whenever metrics are stale (\texttt{metric\_age\_ms} $> 2000\,\text{ms}$), ensemble uncertainty spikes ($\max_i U_i > 80\,\text{ms}$), or inference exceeds budget ($10\,\text{ms}$).
+
+\section{Experimental Setup}
+All experiments ran locally on macOS (Python~3.13.3, ARM64) using isolated TCP ports per phase (\texttt{8101+} through \texttt{8501+}). To prevent cold-start TCP handshake artifacts observed in Phase~1, Phase~2+ benchmarks issue warmup requests before timing. Subprocess \texttt{stderr} streams are redirected to disk-backed temporary files rather than unread OS pipes (Section~\ref{sec:bugs}).
+
+\section{Backend Characterization \& Conventional Baselines}
+\subsection{Phase 1: Capacity Scaling \& GIL Contention}
+Table~\ref{tab:phase1} summarizes isolated backend behavior from \texttt{experiments/phase1\_benchmark.py}. Warm single-request latencies closely match the theoretical $c_a / c_c = 1.5/0.6 = 2.50\times$ ratio ($2.42\times$ on \texttt{/data?size\_kb=64}, $2.44\times$ on \texttt{/compute?complexity=3}).
+
+\begin{table}[t]
+\centering
+\caption{Phase 1 Backend Characterization (ms, Real Measured Data)}
+\label{tab:phase1}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Workload & \texttt{a} (1.5) & \texttt{b} (1.0) & \texttt{c} (0.6) \\
+\midrule
+\texttt{/light} (seq, $n=5$) & 21.4\textsuperscript{*} & 15.9 & 23.0 \\
+\texttt{/data?size\_kb=16} (seq) & 32.8 & 51.2 & 72.6 \\
+\texttt{/data?size\_kb=64} (seq) & 49.1 & 73.2 & 118.6 \\
+\texttt{/compute?complexity=1} (seq) & 37.5 & 53.1 & 87.3 \\
+\texttt{/compute?complexity=3} (seq) & 103.4 & 153.8 & 251.8 \\
+\texttt{/compute?c=1} (\texttt{conc=12}, Mean) & 381.8 & 548.1 & 647.7 \\
+\texttt{/compute?c=1} (\texttt{conc=12}, P99) & 472.3 & 662.3 & 1023.6 \\
+\texttt{/health} (under 8$\times$\texttt{/compute}) & --- & --- & 95.2 \\
+\bottomrule
+\multicolumn{4}{@{}l}{\footnotesize \textsuperscript{*}Cold-start first-request TCP/warmup overhead (Net/Ovh = 10.5\,ms).}
+\end{tabular}
+\end{table}
+
+\textbf{Mechanistic Reasoning.} Two subtle runtime effects emerged: (1)~\emph{GIL serialization}: even with zero semaphore wait at \texttt{conc=2}, \texttt{backend-a}'s \texttt{/compute} latency nearly doubled ($35.9\to 65.2$\,ms) because pure-Python loops inside worker threads still contend on a single process GIL; (2)~\emph{health-check saturation}: although \texttt{/health} bypassed the semaphore (\texttt{queue=0.0\,ms}), it spiked to \textbf{95.2\,ms} under an 8$\times$ CPU burst because Uvicorn's event loop waited for the GIL. This directly motivated adding hysteresis ($2$ consecutive failures/recoveries) and a generous $1.0$\,s health timeout in Phase~2.
+
+\subsection{Phase 2: Failure Modes of Conventional Heuristics}
+Table~\ref{tab:phase2} reports Phase~2 benchmarks across steady heterogeneous, burst, mixed-complexity, and crash-recovery scenarios.
+
+\begin{table}[t]
+\centering
+\caption{Phase 2 Conventional Routing Benchmarks (\texttt{n=48--60})}
+\label{tab:phase2}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Scenario & Strategy & Mean & P99 & RPS & Dist (a/b/c) \\
+\midrule
+Steady (\texttt{conc=3}) & \texttt{round\_robin} & 84.0 & 194.4 & 34.7 & 16/16/16 \\
+Steady (\texttt{conc=3}) & \texttt{random} & 92.9 & 236.9 & 31.7 & 21/13/14 \\
+Steady (\texttt{conc=3}) & \textbf{\texttt{least\_conn}} & \textbf{54.1} & \textbf{92.0} & \textbf{53.7} & \textbf{22/16/10} \\
+Steady (\texttt{conc=3}) & \texttt{least\_resp\_t} & 97.6 & 211.0 & 30.4 & 37/8/3 \\
+\midrule
+Burst (\texttt{conc=12}) & \texttt{round\_robin} & 282.9 & 701.1 & 32.5 & 16/16/16 \\
+Burst (\texttt{conc=12}) & \texttt{random} & 254.7 & 728.2 & 36.8 & 16/17/15 \\
+Burst (\texttt{conc=12}) & \textbf{\texttt{least\_conn}} & \textbf{198.6} & \textbf{387.1} & \textbf{55.3} & \textbf{22/16/10} \\
+Burst (\texttt{conc=12}) & \texttt{least\_resp\_t} & 520.7 & 1048.9 & 19.5 & 12/15/21 \\
+\midrule
+Mixed (\texttt{conc=6}) & \texttt{round\_robin} & 416.6 & 1561.1 & 12.8 & 20/20/20 \\
+Mixed (\texttt{conc=6}) & \texttt{random} & 145.0 & 479.0 & 37.0 & 23/19/18 \\
+Mixed (\texttt{conc=6}) & \textbf{\texttt{least\_conn}} & \textbf{101.4} & 480.9 & \textbf{54.2} & \textbf{30/15/15} \\
+Mixed (\texttt{conc=6}) & \texttt{least\_resp\_t} & 195.8 & 500.4 & 29.4 & 41/10/9 \\
+\midrule
+Crash (\texttt{c} killed) & \texttt{rr (fail)} & 17.7 & 24.2 & 159.8 & 9/9/0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Reasoning Behind Observed Failures.}
+\begin{itemize}
+    \item \emph{Emergent Proportionality of Least Connections:} Without knowing static capacities, \texttt{least\_connections} settled at 22/16/10 (45.8\%/33.3\%/20.8\%), closely mirroring the true capacity share (48.4\%/32.3\%/19.4\%).
+    \item \emph{LRT Oscillatory Stampede:} On \texttt{conc=12} bursts, pure LRT \emph{inverted} load (12/15/21, sending the most traffic to the slowest server). All concurrent arrivals observed the same stale EWMA, dogpiled \texttt{backend-a}, spiked its EWMA, stampeded \texttt{backend-b}, and finally stampeded \texttt{backend-c} (2.84$\times$ lower RPS than LC).
+    \item \emph{Round Robin Periodic Aliasing:} On the 3-step repeating mixed pattern [\texttt{light}, \texttt{light}, \texttt{compute?c=3}] across 3 backends, Round Robin aligned in lockstep and sent 100\% of heavy compute calls to slow \texttt{backend-c}, collapsing throughput to \textbf{12.8\,RPS} (P99 \textbf{1561.1\,ms}).
+    \item \emph{Failure Recovery:} Terminating \texttt{backend-c} mid-flight yielded \textbf{0.0\%} client errors: 8/18 requests were rescued via retry/fallback, and the health checker marked \texttt{backend-c} unhealthy within $\sim$1.8\,s.
+\end{itemize}
+
+\section{Observability \& Exploratory Data Analysis}
+Phase~3 instrumented each backend with a non-blocking \texttt{GET /metrics} endpoint calling \texttt{psutil.Process().cpu\_percent(interval=None)} (primed once at startup; blocking intervals would freeze the event loop). Over a six-regime workload (\texttt{round\_robin}, 0.25\,s sampling, 3.0\,s rolling window), we collected 144 scrapes (100.0\% success; mean scrape latency 28.05\,ms, P95 109.93\,ms) and 198 HTTP~200 request records.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{phase3/01_timeseries_metrics.png}
+\caption{Phase 3 multi-regime time series under Round Robin routing. CPU\% jumps abruptly from $\sim$1.2\% to 55--100\% because \texttt{psutil} reports unsmoothed interval averages, and pins near 100.3\% due to the single-process Python GIL. Notably, after \texttt{heavy\_burst} ends ($\sim t=7.5$\,s), \texttt{cpu\_percent} and \texttt{in\_flight} drop immediately while the 3\,s rolling P95 latency stays stuck near 1{,}250\,ms (window lag).}
+\label{fig:p3_ts}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\begin{subfigure}[b]{0.49\textwidth}
+    \includegraphics[width=\textwidth]{phase3/02_correlation_heatmap.png}
+    \caption{Pearson linear vs.\ Spearman monotonic correlations.}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.49\textwidth}
+    \includegraphics[width=\textwidth]{phase3/04_capacity_and_bottlenecks.png}
+    \caption{CPU\% saturation ceiling, active connections, and overhead.}
+\end{subfigure}
+\caption{Phase 3 feature-diagnostic plots. \texttt{capacity} ($\rho=-0.647$), \texttt{in\_flight} ($\rho=+0.457$), and LB-side \texttt{active\_connections} ($\rho=+0.448$) correlate most strongly with \texttt{ewma\_latency\_ms}, while \texttt{cpu\_percent} pins vertically at 100\% as queue wait explodes.}
+\label{fig:p3_corr}
+\end{figure*}
+
+Table~\ref{tab:corr} summarizes metric correlations with rolling and EWMA latency. Three critical modeling insights follow:
+\begin{enumerate}
+    \item \emph{Rolling-Window Lag:} Window averages lag behind regime cooldowns (Fig.~\ref{fig:p3_ts}), attenuating Pearson correlation with \texttt{cpu\_percent} from $0.529$ (\texttt{ewma\_lat}) down to $0.239$ (\texttt{avg\_lat}). This confirms models must predict \emph{per-request} latency from instantaneous pre-dispatch state.
+    \item \emph{CPU Ceiling Blindness:} Once \texttt{backend-c} saturates one core (Fig.~\ref{fig:p3_corr}b), \texttt{cpu\_percent} stays flat at $\sim$100\% while latency swings from 100\,ms to 800\,ms; meanwhile \texttt{in\_flight} continues growing ($2\to 8$).
+    \item \emph{Zero-Lag Proxy:} Load-balancer \texttt{active\_connections} tracks backend \texttt{in\_flight} at $r=0.96$ ($\rho=0.98$) with zero network scrape latency.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{Phase 3 Metric Correlations with Latency Targets}
+\label{tab:corr}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Feature & $r_{\mathrm{avg}}$ & $r_{\mathrm{ewma}}$ & $\rho_{\mathrm{p95}}$ & $\rho_{\mathrm{ewma}}$ \\
+\midrule
+\texttt{capacity} & $-$0.591 & $-$0.529 & $-$0.587 & \textbf{$-$0.647} \\
+\texttt{in\_flight} & 0.259 & \textbf{0.619} & 0.287 & \textbf{0.457} \\
+\texttt{active\_connections} & 0.243 & \textbf{0.589} & 0.286 & \textbf{0.448} \\
+\texttt{active\_workers} & 0.235 & 0.511 & 0.273 & 0.443 \\
+\texttt{cpu\_percent} & 0.239 & 0.529 & 0.202 & 0.397 \\
+\texttt{rps} & 0.039 & 0.156 & 0.381 & 0.385 \\
+\texttt{memory\_mb} & $-$0.189 & 0.015 & 0.052 & 0.253 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Dataset Generation \& Predictive Modeling}
+\subsection{Phase 4: Leak-Free Locust Dataset}
+Using Locust~2.48.0 (\texttt{traffic/locustfile.py}), we generated continuous open-loop traffic across six scenarios: \texttt{stable} (322 rows), \texttt{spike} (539), \texttt{ramp} (520), \texttt{heterogeneous} (392), \texttt{periodic} (653), and \texttt{degradation} (505, throttling \texttt{backend-a} $1.5\to 0.4\to 1.5$ via \texttt{POST /admin/capacity}). Collecting under \texttt{round\_robin} eliminated policy-induced sampling bias: exactly \textbf{980 rows per backend} (2{,}940 total, 0 errors, 9 warmup rows excluded; $p50=67.9$\,ms, $p95=471.9$\,ms, $p99=686.6$\,ms, $\max=1{,}176.2$\,ms).
+
+To prevent temporal and target leakage: (i)~features are captured \emph{strictly before} forwarding or incrementing \texttt{active\_connections}; (ii)~each training scenario is split \emph{chronologically} (70\%/15\%/15\% $\rightarrow$ 1{,}240 train / 266 val / 267 \texttt{test\_chrono}); (iii)~\texttt{periodic} and \texttt{degradation} are 100\% held out as \texttt{test\_unseen} (1{,}158 rows); and (iv)~median imputation and z-score statistics $z_j=(x_j-\mu_{j,\mathrm{train}})/\sigma_{j,\mathrm{train}}$ are fit exclusively on \texttt{train.csv}.
+
+\subsection{Phase 5: Model Comparison \& Ablations}
+We trained classical baselines (\texttt{LinearRegression}, \texttt{Ridge}, \texttt{RandomForestRegressor}), PyTorch \texttt{LatencyMLP} (2$\times$2 ablation: 18 current-state vs.\ 34 lagged features $\times$ MSE vs.\ Huber loss $\mathcal{L}_\delta$ with $\delta=25.0$), and PyTorch \texttt{LatencyLSTM} (consuming ordered $[N,5,4]$ sequences concatenated with 18 static/current features). Huber loss interpolates quadratically for small errors and linearly for outliers:
+\begin{equation}
+\mathcal{L}_\delta(e) =
+\begin{cases}
+\frac{1}{2\delta} e^2, & |e| \le \delta, \\
+|e| - \frac{\delta}{2}, & |e| > \delta .
+\end{cases}
+\end{equation}
+
+\begin{table*}[t]
+\centering
+\caption{Phase 5 Offline Model Comparison Across Chronological and Held-Out Unseen Splits (MAE / RMSE in ms)}
+\label{tab:phase5}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Model & Train (s) & Infer 3c (ms) & Val MAE & Chrono MAE & Chrono RMSE & Unseen MAE & Unseen RMSE & Periodic & Degrad \\
+\midrule
+\textbf{\texttt{MLP\_curr\_Huber}} (18) & 1.783 & \textbf{0.0348} & \textbf{43.14} & \textbf{29.51} & 58.04 & \textbf{39.86} & 89.37 & \textbf{38.32} & 41.84 \\
+\texttt{MLP\_full\_Huber} (34) & 1.595 & 0.0353 & 43.18 & 30.70 & 59.21 & 41.43 & 90.29 & 39.86 & 43.46 \\
+\texttt{MLP\_curr\_MSE} (18) & 1.804 & 0.0352 & 46.67 & 31.37 & \textbf{56.79} & 43.53 & 88.93 & 42.71 & 44.60 \\
+\texttt{LSTM\_seq\_Huber} & 2.484 & 0.2953 & 46.06 & 34.01 & 70.16 & 41.74 & 91.57 & 41.25 & 42.36 \\
+\texttt{MLP\_full\_MSE} (34) & 1.294 & 0.0351 & 47.80 & 35.39 & 61.80 & 45.17 & 90.41 & 44.14 & 46.49 \\
+\texttt{RandomForest} ($d=10$) & 0.330 & 16.4990 & 49.32 & 38.53 & 67.52 & 43.26 & \textbf{82.79} & 48.11 & \textbf{36.99} \\
+\texttt{LSTM\_seq\_MSE} & 2.678 & 0.3001 & 55.10 & 44.50 & 76.38 & 51.16 & 94.85 & 49.11 & 53.81 \\
+\texttt{Ridge} ($\alpha=100.0$) & 0.026 & 0.0903 & 57.97 & 46.88 & 67.80 & 50.63 & 86.26 & 50.31 & 51.03 \\
+\texttt{LinearRegression} & 0.026 & 0.1291 & 61.49 & 49.10 & 69.44 & 52.69 & 87.10 & 52.15 & 53.39 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{phase5/03_model_comparison.png}
+\caption{Phase 5 offline evaluation: (left) chronological vs.\ unseen MAE, (center) accuracy vs.\ 3-candidate inference latency on log scale, and (right) breakdown of unseen scenarios (\texttt{periodic} vs.\ \texttt{degradation}).}
+\label{fig:p5_comp}
+\end{figure*}
+
+\textbf{Analytical Discussion.} Table~\ref{tab:phase5} and Fig.~\ref{fig:p5_comp} highlight four key findings:
+\begin{enumerate}
+    \item \emph{Nonlinearity matters:} Linear/Ridge models suffer high bias ($\ge$46.88\,ms chrono MAE), though Ridge ($\alpha=100$) improves over OLS by shrinking collinear lag features.
+    \item \emph{Huber beats MSE consistently:} Switching MSE to Huber reduced \texttt{chrono\_mae} by 1.86--10.49\,ms across MLP and LSTM because heavy-tailed latency spikes ($p99=686.6$\,ms) otherwise dominate quadratic gradients.
+    \item \emph{Flat lags hurt MLP, and LSTM did not beat compact MLP:} Removing the 16 noisy \texttt{lag1..lag4} features improved MLP MAE on both splits (29.51 vs.\ 30.70\,ms), while \texttt{LSTM\_seq\_Huber} (34.01\,ms, 0.295\,ms inference) trailed \texttt{MLP\_curr\_Huber} (29.51\,ms, 0.035\,ms). On 1{,}240 rows with noisy 250\,ms scrapes, instantaneous state already encodes queue buildup; extra recurrent parameters increase variance.
+    \item \emph{Inference latency rules out Random Forest:} Although RF achieved the lowest \texttt{degradation} MAE (36.99\,ms), its \textbf{16.50\,ms} 3-candidate inference latency is \textbf{474$\times$ slower} than \texttt{MLP\_curr\_Huber} (0.035\,ms)---comparable to an entire \texttt{/light} request.
+\end{enumerate}
+
+A 5-member Deep Ensemble of \texttt{MLP\_curr\_Huber} (\texttt{ml/train\_ensemble.py}, seeds 42/101/202/303/404, 12.39\,s training) further improved accuracy to \textbf{29.21\,ms} chrono MAE ($U=3.70$\,ms) and \textbf{39.28\,ms} unseen MAE ($U=3.35$\,ms).
+
+\section{Live Nine-Strategy Evaluation (Phase 8)}
+We benchmarked all nine strategies live across three repeated-trial scenarios using \texttt{experiments/phase8\_final\_benchmark.py}: \texttt{mixed\_heterogeneous} (\texttt{conc=6}, $n=48$, 3 trials), \texttt{compute\_burst} (\texttt{conc=12}, $n=45$, 2 trials), and \texttt{degraded\_backend\_a} (\texttt{backend-a} silently throttled $1.5\to 0.4$, \texttt{conc=6}, $n=45$, 2 trials).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{phase8/01_final_comparison.png}
+\caption{Phase 8 live 9-strategy end-to-end benchmark (mean latency $\pm$ standard deviation across repeated trials; lower is better). Orange bars denote ML strategies; blue bars denote conventional baselines.}
+\label{fig:p8_final}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Phase 8 Live End-to-End Benchmark Results Across All Nine Strategies (\texttt{errors = 0} in All Runs)}
+\label{tab:phase8}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l|rrrrr|rrrr|rrrr@{}}
+\toprule
+& \multicolumn{5}{c|}{\textbf{Mixed Heterogeneous (\texttt{conc=6}, 3 trials)}} & \multicolumn{4}{c|}{\textbf{Compute Burst (\texttt{conc=12}, 2 trials)}} & \multicolumn{4}{c}{\textbf{Degraded \texttt{backend-a} (\texttt{conc=6}, 2 trials)}} \\
+Strategy & Mean$\pm$Std & P95 & P99 & RPS & Infer\textsuperscript{\dag} & Mean$\pm$Std & P95 & P99 & RPS & Mean$\pm$Std & P95 & P99 & RPS \\
+\midrule
+\texttt{random} & 171.1$\pm$41.4 & 630.3 & 686.5 & 34.5 & --- & 273.5$\pm$5.8 & 690.8 & 773.0 & 37.4 & 235.7$\pm$1.5 & 708.1 & 796.3 & 22.6 \\
+\texttt{round\_robin} & 149.4$\pm$10.0 & 464.8 & 526.5 & 33.9 & --- & 277.6$\pm$16.6 & 638.0 & 681.2 & 32.7 & 195.7$\pm$5.5 & 554.9 & 623.1 & 29.2 \\
+\texttt{weighted\_rr} & 121.1$\pm$6.8 & 277.6 & 592.6 & 37.6 & --- & \textbf{206.8$\pm$4.5} & \textbf{265.3} & \textbf{282.7} & \textbf{53.8} & 273.4$\pm$0.9 & 1144.3 & 1238.2 & 21.1 \\
+\texttt{least\_conn} & 128.3$\pm$21.4 & 457.1 & 751.0 & 39.8 & --- & 288.6$\pm$82.7 & 499.9 & 665.3 & 40.0 & \textbf{122.6$\pm$0.7} & \textbf{277.8} & \textbf{301.1} & \textbf{46.9} \\
+\texttt{least\_resp\_t} & 181.0$\pm$22.7 & 435.9 & 493.9 & 32.0 & --- & 480.4$\pm$76.2 & 1002.3 & 1039.0 & 22.6 & 217.7$\pm$6.0 & 592.2 & 803.2 & 26.7 \\
+\texttt{ml\_mlp} & 122.1$\pm$12.9 & 324.7 & 427.9 & 44.5 & 0.27 & 211.7$\pm$5.4 & 290.3 & 314.3 & 48.7 & 167.2$\pm$6.1 & 643.4 & 713.3 & 32.1 \\
+\texttt{ml\_lstm} & 122.6$\pm$24.3 & 302.7 & 381.0 & 45.4 & 0.79 & 299.8$\pm$56.3 & 422.0 & 472.2 & 37.6 & 152.1$\pm$19.2 & 505.6 & 746.7 & 35.0 \\
+\texttt{ml\_uncertainty} & 107.8$\pm$5.0 & 293.8 & 338.5 & 49.9 & 0.56 & 255.8$\pm$44.8 & 338.1 & 383.0 & 45.4 & 169.0$\pm$7.7 & 700.2 & 854.7 & 31.7 \\
+\texttt{ml\_adaptive} & \textbf{100.9$\pm$0.6} & \textbf{242.9} & \textbf{291.2} & \textbf{54.6} & 0.33 & 233.5$\pm$3.8 & 287.8 & 296.6 & 45.9 & 163.6$\pm$1.7 & 620.5 & 720.2 & 32.8 \\
+\bottomrule
+\multicolumn{14}{@{}l}{\footnotesize \textsuperscript{\dag}Live in-proxy end-to-end inference + feature-assembly latency (ms) measured during \texttt{mixed\_heterogeneous}.}
+\end{tabular}
+\end{table*}
+
+\textbf{Mechanistic Interpretation.}
+\begin{enumerate}
+    \item \emph{Why \texttt{ml\_adaptive} won \texttt{mixed\_heterogeneous}:} Unlike \texttt{least\_connections} (which treats a 12\,ms \texttt{/light} request identically to a 250\,ms \texttt{/compute?complexity=3} request), ML conditions on $R$ before dispatching. Deep Ensemble uncertainty penalty ($\lambda U_i$) plus score smoothing/hysteresis slashed variance ($\pm 0.6$\,ms vs.\ $\pm 21.4$\,ms for LC) and cut P99 from \textbf{751.0\,ms} to \textbf{291.2\,ms}.
+    \item \emph{Why \texttt{weighted\_round\_robin} edged out ML on \texttt{compute\_burst}:} When all requests are homogeneous and configured weights match true capacities, static proportional allocation (44/28/18) is already near-optimal with zero feature-assembly or PyTorch overhead.
+    \item \emph{Why \texttt{least\_connections} dominated \texttt{degraded\_backend\_a}:} Both \texttt{weighted\_round\_robin} (273.4\,ms, P99 1{,}238.2\,ms) and ML policies (152--169\,ms) received the stale nominal \texttt{capacity=1.5} for \texttt{backend-a}, causing over-allocation to the throttled server. Pure \texttt{least\_connections} assumes nothing about static capacity and immediately balanced traffic (26/40/24).
+\end{enumerate}
+
+\section{Engineering Lessons, Bugs Caught \& Reproducibility}\label{sec:bugs}
+\begin{itemize}
+    \item \textbf{64\,KB \texttt{stderr=PIPE} Event-Loop Deadlock:} During early Phase~2 runs, Scenario~C froze with 40\% timeouts because spawned FastAPI/Uvicorn servers wrote $\sim$600 \texttt{INFO} lines into an unread \texttt{subprocess.PIPE}, filling macOS's 64\,KB pipe buffer and blocking synchronous logging writes inside the event loop. Redirecting \texttt{stderr} to disk-backed \texttt{tempfile.TemporaryFile} eliminated the deadlock completely.
+    \item \textbf{Pre-Scrape vs.\ Post-Scrape Clock Clamping:} Phase~3 initially logged \texttt{metric\_age\_ms = 0.0} on every row because age was computed against a pre-scrape timestamp. Sampling a fresh monotonic clock post-scrape fixed staleness reporting.
+    \item \textbf{Reproducibility Tiers:} Offline ML (\texttt{ml/preprocess.py}, Notebooks~1--3, \texttt{ml/train\_ensemble.py}, and all 33 \texttt{pytest} tests) is \emph{bit-exact deterministic} under fixed seeds. Live benchmarks are \emph{trend-reproducible}: absolute latencies scale with host CPU speed, so raw CSVs, checkpoints, and plots are committed alongside automated spawn scripts.
+\end{itemize}
+
+\section{Limitations \& Future Work}
+\begin{enumerate}
+    \item \textbf{Static Capacity Feature Drift:} The clearest limitation exposed by Phase~8 is conditioning ML on fixed nominal \texttt{capacity}. Replacing it with an online effective-capacity estimator (e.g., EWMA of completed work units per second per backend) or triggering uncertainty-based fallback on residual drift would let ML match \texttt{least\_connections} during silent throttling.
+    \item \textbf{Single-Host Contention:} All processes share one laptop's CPU cores and loopback interface; wide-area TCP jitter, packet loss, and TLS termination are not modeled.
+    \item \textbf{Offline Policy Collection:} Training exclusively on \texttt{round\_robin} avoided sampling bias but incurs artificial slowdown in production; epsilon-greedy exploration or shadow scoring is a natural next step.
+\end{enumerate}
+
+\section{Conclusion}
+We built, verified, and critically evaluated a pure-Python intelligent HTTP load balancer spanning systems engineering, observability, dataset design, and PyTorch deep learning. Across 33 passing tests and controlled multi-trial benchmarks, we showed that ML-based load balancing is \emph{neither a silver bullet nor mere hype}: compact, Huber-trained, uncertainty-aware neural routing delivers substantial mean and tail latency wins (\textbf{$-$21.4\% mean, $-$46.9\% P95}) on heterogeneous mixed workloads with sub-millisecond in-proxy overhead (0.33\,ms), while simpler classical policies remain stronger when requests are homogeneous with accurate static weights or when silent capacity drift invalidates static model inputs.
+
+\begin{thebibliography}{9}
+\bibitem{dean2013tail} J.~Dean and L.~A.~Barroso, ``The tail at scale,'' \textit{Commun.\ ACM}, vol.~56, no.~2, pp.~74--80, 2013.
+\bibitem{lakshminarayanan2017simple} B.~Lakshminarayanan, A.~Pritzel, and C.~Blundell, ``Simple and scalable predictive uncertainty estimation using deep ensembles,'' in \textit{Proc.\ NeurIPS}, 2017.
+\bibitem{huber1964robust} P.~J.~Huber, ``Robust estimation of a location parameter,'' \textit{Ann.\ Math.\ Stat.}, vol.~35, no.~1, pp.~73--101, 1964.
+\bibitem{little1961proof} J.~D.~C.~Little, ``A proof for the queuing formula: $L = \lambda W$,'' \textit{Oper.\ Res.}, vol.~9, no.~3, pp.~383--387, 1961.
+\bibitem{sculley2015hidden} D.~Sculley et al., ``Hidden technical debt in machine learning systems,'' in \textit{Proc.\ NeurIPS}, 2015.
+\end{thebibliography}
+
+\end{document}
